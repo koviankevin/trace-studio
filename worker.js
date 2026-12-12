@@ -1,4 +1,4 @@
-import {TraceJSONReader,TraceIndex,demoTrace,LIMITS} from './core.js?v=0.13.0';
+import {TraceJSONReader,TraceIndex,demoTrace,LIMITS} from './core.js?v=1.1.0';
 import {RelationIndex} from './relations.js?v=0.13.0';
 import {summarizeGroups} from './track-layout.js?v=1.0.1';
 import {hardwareDemo} from './hardware-demo.js?v=1.0.1';
@@ -159,7 +159,7 @@ onmessage=async({data})=>{
     else if(type==='cancelAnalysis'){analysisToken++;}
     else if(type==='detail'&&db){const current=db,index=relations,token=++detailToken,cancelled=()=>token!==detailToken||db!==current,detail=current.detail(data.record);const links=await index.findAsync(detail.event,data.record,detail.endEvent,{cancelled,onProgress:progress=>send('detailProgress',{requestId,...progress})});send('detail',{requestId,...detail,facts:extractRecordFacts(detail,extensionHost.argumentSchema),links});}
     else if(type==='cancelDetail'){detailToken++;}
-    else if(type==='search'&&db){const current=db,token=++searchToken,cancelled=()=>token!==searchToken||db!==current;const result=await current.search(data.term,100,scanned=>send('searchProgress',{requestId,scanned}),{cancelled});send('search',{requestId,...result});}
+    else if(type==='search'&&db){const current=db,token=++searchToken,cancelled=()=>token!==searchToken||db!==current;const result=await current.search(data.term,100,scanned=>send('searchProgress',{requestId,scanned}),{cancelled,cursor:data.cursor,trackIds:data.trackIds,start:data.start,end:data.end});send('search',{requestId,...result});}
     else if(type==='cancelSearch'){searchToken++;}
     else if(type==='neighbor'&&db){
       send('neighbor',{requestId,record:db.neighbor(data.record,data.direction)});
