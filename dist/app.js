@@ -6,12 +6,13 @@ import {loadExtensionHost} from './extensions/runtime.js?v=1.0.1';
 import {counterPlot,formatCounterValue} from './counter-plot.js?v=0.3.2';
 import {extractArgumentFacts} from './argument-facts.js?v=1.0.1';
 import {fallbackEventName,missingEventName,processName} from './event-labels.js?v=0.13.0';
-import {comparisonHTML} from './comparison-view.js?v=0.7.0';
+import {comparisonHTML} from './comparison-view.js?v=1.1.0';
 import {selectRelationLines,groupRelationCandidates,relationRecordKey,relationKey,relationAssociations,relationEndpoint,isExplicitRelation} from './relation-view.js?v=0.16.1';
 import {formatTimestamp,formatTimeWindow} from './time-format.js?v=0.7.0';
 import {replaceFocusedContent,trapDialogTab} from './focus.js?v=0.10.0';
 import {RuntimeMetrics} from './runtime-metrics.js?v=0.14.0';
 import {WorkspaceTabs} from './workspace-tabs.js?v=0.15.0';
+import {comparisonSelection,traceScope,selectionReference,revealOffset} from './workspace-controls.js?v=1.1.0';
 const extensionHost=await loadExtensionHost();
 const $=id=>document.getElementById(id), esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const state={info:null,start:0,end:1,tracks:[],layout:[],rows:new Map(),groups:[],collapsed:new Set(),groupRows:new Map(),lanes:new Map(),density:'compact',pins:new Set(),expanded:new Set(),selected:null,detail:null,links:[],area:null,filter:'',view:'timeline',query:0,detailId:0,searchId:0,analysisId:0,analysis:null,analysisBusy:false,showLinks:true};
@@ -26,6 +27,8 @@ function relationCandidates(){const groups=groupRelationCandidates(state.links,s
 let argumentFocus=null;
 let pendingFiles=[],loadRequestId=0,workspaceRequest=0,savedTraces=[],comparisonIds=new Set(),comparisonRequest=0,comparisonBusy=false,comparisonResult=null,pendingNavigation=null;
 const workspaceTabs=new WorkspaceTabs((()=>{try{return localStorage.getItem('trace-studio-tabs');}catch{return null;}})());
+let manualComparison=false,comparisonSnapshot='',analysisSnapshot='',searchSnapshot='',searchPage=0,searchCursors=[null];
+const selections=new Map();
 let pendingClose=null,closeRequest=0;
 function saveWorkspace(){try{if(workspaceTabs.ids!==null)localStorage.setItem('trace-studio-tabs',JSON.stringify(workspaceTabs.ids));}catch{}}
 let cacheLimit=64;try{const value=Number(localStorage.getItem('trace-studio-cache-limit')??64);if([0,32,64,128,256].includes(value))cacheLimit=value;}catch{}
@@ -38,14 +41,33 @@ function number(n){return n.toLocaleString('en-US');}
 function toast(message){$('toast').textContent=message;$('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,6500);}
 function send(type,data={}){if(['import','restore','demo','hardwareDemo'].includes(type))data={requestId:loadRequestId,...data};if(['query','detail','cancelDetail','neighbor','search','analysis'].includes(type))data={traceId:state.info?.id,...data};worker.postMessage({type,...data});}
 function forgetCaches(ids){try{if(ids.includes(localStorage.getItem('trace-studio-session'))){if(state.info&&!ids.includes(state.info.id))localStorage.setItem('trace-studio-session',state.info.id);else localStorage.removeItem('trace-studio-session');}}catch{}}
-function startWorker(){worker?.terminate();queryBusy=false;queryDirty=false;clearTimeout(queryTimer);queryTimer=null;const active=new Worker(new URL('./worker.js?v=1.0.1',import.meta.url),{type:'module'});worker=active;active.onmessage=event=>{if(worker===active)handleMessage(event);};active.postMessage({type:'cachePolicy',limitMB:cacheLimit});active.onerror=e=>{if(worker!==active)return;finishLoading();toast(`背景引擎錯誤：${e.message}`);};}
+function startWorker(){worker?.terminate();queryBusy=false;queryDirty=false;clearTimeout(queryTimer);queryTimer=null;const active=new Worker(new URL('./worker.js?v=1.1.0',import.meta.url),{type:'module'});worker=active;active.onmessage=event=>{if(worker===active)handleMessage(event);};active.postMessage({type:'cachePolicy',limitMB:cacheLimit});active.onerror=e=>{if(worker!==active)return;finishLoading();toast(`背景引擎錯誤：${e.message}`);};}
 function finishLoading(){importing=false;importCancelling=false;if($('loading').open)$('loading').close();}
+function captureScopeControls(){
+  return {
+    scope:$('analysis-scope').value, group:$('analysis-group').value, search:$('search-scope').value,
+    argumentFocus, label:$('argument-focus').textContent, cross:$('argument-cross-process').checked
+  };
+}
+function restoreScopeControls(saved){
+  $('analysis-scope').value=saved.scope;
+  $('analysis-group').value=saved.group;
+  $('search-scope').value=saved.search;
+  argumentFocus=saved.argumentFocus;
+  $('argument-focus').textContent=saved.label;
+  $('argument-cross-label').hidden=argumentFocus?.kind!=='memory';
+  $('argument-cross-process').checked=saved.cross;
+}
 function beginLoading(title='正在讀取 Trace',remember=true){
-  $('cancel-search').hidden=true;
+  $('cancel-search').hidden=$('search-pages').hidden=true;
+  const previousKey=analysisSnapshot;
+  searchSnapshot=analysisSnapshot='';searchPage=0;searchCursors=[null];
+  $('analysis-status').textContent='請選擇範圍後開始分析。';
   runtimeMetrics.reset();displayedQuery=0;
+  if(comparisonBusy){comparisonRequest++;send('cancelAnalysis');$('comparison-status').textContent='切換檔案後請重新比較。';}
   saveTraceView();loadRequestId++;state.query++;state.detailId++;state.searchId++;setComparisonBusy(false);
   queryBusy=false;queryDirty=false;clearTimeout(queryTimer);queryTimer=null;
-  if(remember&&state.info)importRecovery={id:state.info.id,start:state.start,end:state.end,filter:state.filter,view:state.view,pins:new Set(state.pins),expanded:new Set(state.expanded),collapsed:new Set(state.collapsed),lanes:new Map(state.lanes),selected:state.selected,detail:state.detail,links:state.links,area:state.area,analysis:state.analysis,detailsHidden:$('details').hidden,scrollTop:$('tracks-scroll').scrollTop};
+  if(remember&&state.info)importRecovery={controls:captureScopeControls(),previousAnalysisKey:previousKey,id:state.info.id,start:state.start,end:state.end,filter:state.filter,view:state.view,pins:new Set(state.pins),expanded:new Set(state.expanded),collapsed:new Set(state.collapsed),lanes:new Map(state.lanes),selected:state.selected,detail:state.detail,links:state.links,area:state.area,analysis:state.analysis,detailsHidden:$('details').hidden,scrollTop:$('tracks-scroll').scrollTop};
   importing=true;importCancelling=false;$('cancel').disabled=false;state.info=null;state.rows.clear();state.selected=null;state.links=[];state.area=null;state.detail=null;
   counterEdges.clear();
   argumentFocus=null;$('argument-focus').textContent='全部事件';$('argument-cross-label').hidden=true;
@@ -60,7 +82,13 @@ function recoverImport(message){
 function loadFile(file){if(!file)return;if(!/\.(json|gz|tar|tgz)$/i.test(file.name)){toast('目前支援 JSON、JSON.gz、tar、tar.gz 與 tgz。');return;}if(!worker)startWorker();beginLoading(pendingFiles.length?`正在讀取 ${file.name}（另有 ${pendingFiles.length} 份待開啟）`:'正在讀取 Trace');send('import',{file,requestId:loadRequestId});}
 function loadFiles(files){if(importing||pendingClose){toast('請先完成或取消目前的匯入。');return;}const valid=[...files].filter(file=>/\.(json|gz|tar|tgz)$/i.test(file.name));if(!valid.length){toast('請選擇 JSON／JSON.gz／tar.gz Trace。');return;}pendingFiles=valid;loadFile(pendingFiles.shift());}
 function loadDemo(){if(pendingClose)return;if(!worker)startWorker();beginLoading('正在準備多核心示範 Trace');send('hardwareDemo',{requestId:loadRequestId});}
-function saveTraceView(){if(!state.info)return;traceViews.delete(state.info.id);traceViews.set(state.info.id,{start:state.start,end:state.end,filter:state.filter,pins:[...state.pins],expanded:[...state.expanded],collapsed:[...state.collapsed],scrollTop:$('tracks-scroll').scrollTop});while(traceViews.size>50)traceViews.delete(traceViews.keys().next().value);try{localStorage.setItem('trace-studio-views',JSON.stringify([...traceViews]));}catch{}}
+function saveTraceView(){
+  if(!state.info)return;
+  const id=state.info.id;
+  selections.delete(id);
+  if(state.selected)selections.set(id,{record:selectionReference(state.selected),hidden:$('details').hidden});
+  if(selections.size>50)selections.delete(selections.keys().next().value);
+  traceViews.delete(state.info.id);traceViews.set(state.info.id,{start:state.start,end:state.end,filter:state.filter,pins:[...state.pins],expanded:[...state.expanded],collapsed:[...state.collapsed],scrollTop:$('tracks-scroll').scrollTop});while(traceViews.size>50)traceViews.delete(traceViews.keys().next().value);try{localStorage.setItem('trace-studio-views',JSON.stringify([...traceViews]));}catch{}}
 function restoreTraceView(id){const view=traceViews.get(id);if(!view||typeof view!=='object')return;const start=Math.max(state.info.start,Number(view.start)),end=Math.min(state.info.end,Number(view.end));if(Number.isFinite(start)&&Number.isFinite(end)&&end>start){state.start=start;state.end=end;}state.filter=typeof view.filter==='string'?view.filter.slice(0,500):'';$('track-filter').value=state.filter;for(const key of ['pins','expanded','collapsed'])if(Array.isArray(view[key]))state[key]=new Set(view[key].slice(0,8192));}
 function refreshSavedTraces(){send('sessions',{requestId:`workspace:${++workspaceRequest}`});}
 function openSavedTrace(id,record=null){if(importing||pendingClose)return;if(id===state.info?.id){if(record)navigateRecord(record);return;}pendingNavigation=record?{id,record}:null;beginLoading('正在切換已保存的 Trace');send('restore',{id});}
@@ -72,7 +100,7 @@ function emptyWorkspace(){
   for(const id of ['track-labels','insights-list','analysis-results','info-content','details-content'])$(id).innerHTML='';
   $('file-name').textContent=$('side-file').textContent='未開啟 Trace';$('file-subtitle').textContent='開啟檔案或從快取管理還原';$('side-size').textContent='';$('threads-sub').textContent='';$('cache-sub').textContent='本機快取仍保留';$('selection-heading').textContent='事件詳情';$('selection-status').textContent='已關閉 Trace';$('track-filter').value=$('search-input').value='';$('search-results').innerHTML='';$('cancel-search').hidden=true;$('argument-focus').textContent='全部事件';$('argument-cross-label').hidden=true;$('export-analysis').disabled=true;setAnalysisBusy(false);setDetailsVisible(false);setView('timeline');$('tracks-space').style.height='64px';$('track-labels').style.height='0px';$('track-visible').textContent='0 / 0 軌道';$('tracks-scroll').scrollTop=0;
   for(const id of ['timeline','overview','ruler']){const canvas=$(id);canvas.getContext('2d').clearRect(0,0,canvas.width,canvas.height);}
-  renderSavedTraces();paint();
+  workspaceReady(false);renderSavedTraces();paint();
 }
 function closeTraceTab(id){
   if(importing||pendingClose)return;
@@ -82,12 +110,75 @@ function closeTraceTab(id){
   pendingClose={id,active,requestId:++closeRequest};renderSavedTraces();send('closeTrace',{id,requestId:closeRequest});
 }
 function renderSavedTraces(){
-  const usable=savedTraces.filter(item=>!item.busy||item.memory);if(!comparisonIds.size)comparisonIds=new Set(usable.filter(item=>!item.demo).slice(0,2).map(item=>item.id));
+  comparisonIds=new Set(comparisonSelection(savedTraces,workspaceTabs.ids,state.info?.id,manualComparison?comparisonIds:null));
+  invalidateComparison();
   replaceFocusedContent($('trace-tabs'),workspaceTabs.entries(savedTraces).map(item=>`<span class="trace-tab-shell ${item.id===state.info?.id?'active':''}"><button class="trace-tab" data-focus-key="trace:${item.id}" data-trace-open="${item.id}" aria-current="${item.id===state.info?.id?'page':'false'}" title="${esc(item.name)} · ${item.memory?'索引已載入':'本機已保存'}" ${pendingClose||item.busy&&!item.memory?'disabled':''}>${item.memory?'●':'▧'} ${esc(item.name)}</button><button class="trace-tab-close" data-focus-key="close:${item.id}" data-trace-close="${item.id}" aria-label="關閉 Trace ${esc(item.name)}" title="關閉分頁，保留本機快取" ${pendingClose?'disabled':''}>×</button></span>`).join('')||'<span class="trace-tabs-empty">尚未開啟 Trace</span>',{fallback:$('add-traces')});
-  $('comparison-sources').innerHTML=savedTraces.map(item=>`<label><input type="checkbox" data-comparison-id="${item.id}" ${comparisonIds.has(item.id)?'checked':''} ${item.busy&&!item.memory||comparisonBusy?'disabled':''}><span>${esc(item.name)}<small>${bytes(item.bytes)} · ${item.demo?'合成示範':item.memory?'索引已載入':item.busy?'其他分頁使用中':'本機已保存'}</small></span></label>`).join('');
+  revealActiveTab();
+  renderSources();
 }
-function setComparisonBusy(busy){comparisonBusy=busy;$('run-comparison').disabled=busy;$('cancel-comparison').hidden=!busy;$('export-comparison').disabled=busy||!comparisonResult;}
-function openComparison(){const id=state.detail?.facts?.ids.tflite;if(id!==undefined)$('comparison-id').value=id;setView('compare');refreshSavedTraces();}
+function revealActiveTab(){
+  const strip=$('trace-tabs'),active=strip.querySelector?.('.trace-tab-shell.active');
+  if(!active||strip.scrollWidth<=strip.clientWidth)return;
+  const bounds=strip.getBoundingClientRect(),tab=active.getBoundingClientRect();
+  // Scroll the tab strip only. Jumping the whole document interrupts long analysis tables.
+  if(tab.left<bounds.left||tab.width>bounds.width)strip.scrollLeft+=tab.left-bounds.left;
+  else if(tab.right>bounds.right)strip.scrollLeft+=tab.right-bounds.right;
+}
+function comparisonKey(){
+  const range=$('comparison-range').value;
+  return JSON.stringify([String($('comparison-id').value).trim(),range,[...comparisonIds].map(id=>{
+    const view=id===state.info?.id?state:traceViews.get(id);
+    return range==='saved'?[id,view?.start,view?.end]:id;
+  })]);
+}
+function invalidateComparison(){
+  if(!comparisonResult&&!comparisonBusy)return;
+  if(comparisonSnapshot===comparisonKey())return;
+  if(comparisonBusy){comparisonRequest++;send('cancelAnalysis');}
+  comparisonResult=null;
+  setComparisonBusy(false);
+  $('comparison-results').innerHTML='';
+  $('comparison-status').textContent='條件已變更，請重新比較。';
+}
+function comparisonControls(){
+  const items=[...comparisonIds].map(id=>savedTraces.find(item=>item.id===id)).filter(Boolean);
+  $('comparison-count').textContent=`已選 ${items.length} / 3 份`;
+  $('comparison-base').innerHTML=items.map(item=>`<option value="${esc(item.id)}">${esc(item.name)}</option>`).join('');
+  $('comparison-base').disabled=comparisonBusy||items.length<2;
+  $('run-comparison').disabled=comparisonBusy||items.length<2;
+  for(const id of ['comparison-reset','comparison-range','comparison-id'])$(id).disabled=comparisonBusy;
+  for(const input of $('comparison-sources').querySelectorAll?.('input')||[])input.disabled=comparisonBusy||input.dataset.busy==='true';
+  const prompt='請選擇 2–3 份 Trace，可從本機快取加入檔案。';
+  if(!comparisonResult&&!comparisonBusy&&items.length<2)$('comparison-status').textContent=prompt;
+  else if($('comparison-status').textContent===prompt)$('comparison-status').textContent='選擇基準與比較範圍，再開始比較。';
+}
+function renderSources(){
+  const open=new Set(workspaceTabs.ids||[]);
+  const sources=$('comparison-sources');
+  const expanded=sources.querySelector?.('details')?.open;
+  const markup=items=>`<div class="comparison-sources">${items.map(item=>{
+    const busy=!!(item.busy&&!item.memory);
+    return `<label><input type="checkbox" data-busy="${busy}" data-comparison-id="${esc(item.id)}" ${comparisonIds.has(item.id)?'checked':''} ${busy||comparisonBusy?'disabled':''}><span>${esc(item.name)}<small>${bytes(item.bytes)} · ${item.demo?'合成示範':item.memory?'索引已載入':busy?'其他分頁使用中':'本機已保存'}</small></span></label>`;
+  }).join('')}</div>`;
+  const cached=savedTraces.filter(item=>!open.has(item.id));
+  const selected=cached.filter(item=>comparisonIds.has(item.id)).length;
+  sources.innerHTML=markup(workspaceTabs.entries(savedTraces))+(cached.length?`<details ${expanded||selected?'open':''}><summary>僅保存於本機 · ${cached.length} 份</summary>${markup(cached)}</details>`:'');
+  comparisonControls();
+}
+function setComparisonBusy(busy){
+  comparisonBusy=busy;
+  $('cancel-comparison').hidden=!busy;
+  $('export-comparison').disabled=busy||!comparisonResult;
+  comparisonControls();
+}
+function openComparison(){
+  const id=state.detail?.facts?.ids.tflite;
+  if(!comparisonBusy&&id!=null)$('comparison-id').value=id;
+  invalidateComparison();
+  setView('compare');
+  renderSavedTraces();
+  refreshSavedTraces();
+}
 function handleMessage({data}){
   if(data.traceId&&data.traceId!==state.info?.id)return;
   runtimeMetrics.sampleHeap();
@@ -112,11 +203,32 @@ function handleMessage({data}){
       for(const id of data.archive?.ids||[])workspaceTabs.open(id);workspaceTabs.open(data.info.id);saveWorkspace();
       if(recovered){for(const key of ['start','end','filter','view','pins','expanded','collapsed','lanes','selected','detail','links','area','analysis'])state[key]=recovered[key];$('track-filter').value=state.filter;setDetailsVisible(!recovered.detailsHidden);}
       else restoreTraceView(data.info.id);
-      updateInfo(data.restored);setView(recovered?.view||'timeline');updateLayout();if(recovered){$('tracks-scroll').scrollTop=recovered.scrollTop;renderLabels();if(state.detail)renderDetail();if(state.analysis)renderAnalysis();else $('analysis-status').textContent='可重新選擇範圍並開始分析。';}drawOverview();requestQuery();
+      workspaceReady(true);updateInfo(data.restored);
+      if(recovered)restoreScopeControls(recovered.controls);
+      updateLayout();setView(recovered?.view||'timeline');
+      if(recovered){
+        $('tracks-scroll').scrollTop=recovered.scrollTop;
+        renderLabels();
+        if(state.detail)renderDetail();
+        if(state.analysis){
+          analysisSnapshot=recovered.previousAnalysisKey;
+          refreshAnalysis();
+          if(state.analysis)renderAnalysis();
+        }else $('analysis-status').textContent='可重新選擇範圍並開始分析。';
+      }
+      drawOverview();requestQuery();
       if(!recovered&&!data.info.source.demo)toast(data.memoryRestored?'已直接切換至小檔索引快取。':data.restored?'已從本機快取還原，不需重新解析。':`已完成索引：${number(data.info.count)} 筆事件，${data.info.importSeconds.toFixed(2)} 秒。`);
       if(data.archive)toast(`封裝已保存 ${data.archive.imported} 份 Trace；${data.archive.skipped} 份略過、${data.archive.failed} 份失敗。${data.archive.complete?'':` 封裝未完整讀完：${data.archive.error}`}`);
-      if(recovered){toast(`${recovered.notice} 已返回上一份 Trace。`);if(state.view==='events'&&$('search-input').value.trim())search();}else{searchResults=[];$('search-input').value='';$('search-results').innerHTML='<p class="empty-state">輸入關鍵字搜尋目前的 Trace。每次最多顯示 100 筆。</p>';}
-      refreshSavedTraces();if(!recovered){const scroll=traceViews.get(data.info.id)?.scrollTop;if(Number.isFinite(scroll))$('tracks-scroll').scrollTop=Math.max(0,Math.min(1e8,scroll));renderLabels();requestQuery();}if(pendingNavigation?.id===data.info.id){const record=pendingNavigation.record;pendingNavigation=null;navigateRecord(record);}if(pendingFiles.length)loadFile(pendingFiles.shift());
+      if(recovered){toast(`${recovered.notice} 已返回上一份 Trace。`);if(state.view==='events'&&$('search-input').value.trim())search();}else{searchResults=[];$('search-input').value='';$('search-results').innerHTML='<p class="empty-state">輸入關鍵字搜尋目前的 Trace。每頁 100 筆，可繼續翻頁。</p>';}
+      refreshSavedTraces();if(!recovered){const scroll=traceViews.get(data.info.id)?.scrollTop;if(Number.isFinite(scroll))$('tracks-scroll').scrollTop=Math.max(0,Math.min(1e8,scroll));renderLabels();requestQuery();}if(pendingNavigation?.id===data.info.id){const record=pendingNavigation.record;pendingNavigation=null;navigateRecord(record);}
+      else if(!recovered&&!pendingFiles.length&&selections.has(state.info.id)){
+        const {record,hidden}=selections.get(state.info.id);
+        if(state.info.tracks[record.trackId]){
+          selectRecord(record);
+          if(hidden)setDetailsVisible(false);
+        }
+      }
+      if(pendingFiles.length)loadFile(pendingFiles.shift());
       break;
     }
     case 'query':{
@@ -129,22 +241,29 @@ function handleMessage({data}){
     }
     case 'detail':if(data.requestId===state.detailId){state.detail=data;state.links=data.links?.matches||[];renderDetail();paint();}break;
     case 'searchProgress':if(data.requestId===state.searchId)$('search-results').innerHTML=`<p class="empty-state">搜尋中… 已掃描 ${number(data.scanned)} 筆索引</p>`;break;
-    case 'search':if(data.requestId===state.searchId){$('cancel-search').hidden=true;searchResults=data.results;renderEventRows($('search-results'),data.results,data.capped?'顯示前 100 筆符合結果。縮小關鍵字可找到更精確的事件。':`找到 ${number(data.results.length)} 筆事件。`,true);}break;
+    case 'search':if(data.requestId===state.searchId)renderSearchPage(data);break;
     case 'searchCancelled':if(data.requestId===state.searchId){$('cancel-search').hidden=true;searchResults=[];$('search-results').innerHTML='<p class="empty-state">搜尋已取消，Trace 保留。</p>';}break;
     case 'neighbor':if(data.record)selectRecord(data.record,true);else toast('已到達這條軌道的邊界。');break;
     case 'analysisProgress':if(data.requestId===state.analysisId)$('analysis-status').textContent=data.stage==='args'?`解析 Args：${number(data.scanned)} / ${number(data.total)} 筆索引，已讀 ${number(data.events)} 個事件${data.focused?`，符合 ${number(data.matched)} 筆`:``}，${data.elapsed.toFixed(1)} 秒。時間軸仍可操作。`:`背景分析中：${number(data.scanned)} / ${number(data.total)} 筆索引，已找到 ${number(data.complete)} 個區段，${data.elapsed.toFixed(1)} 秒。時間軸仍可操作。`;break;
-    case 'analysis':if(data.requestId===state.analysisId){state.analysis=data.result;setAnalysisBusy(false);renderAnalysis();}break;
+    case 'analysis':if(data.requestId===state.analysisId){state.analysis=data.result;setAnalysisBusy(false);
+      if(analysisSnapshot!==analysisKey()){refreshAnalysis();break;}
+      renderAnalysis();}break;
     case 'analysisCancelled':if(data.requestId===state.analysisId){setAnalysisBusy(false);$('analysis-status').textContent='分析已取消，trace 保留。';}break;
     case 'cachePolicy':refreshSavedTraces();break;
     case 'sessions':if(data.requestId===`workspace:${workspaceRequest}`){savedTraces=data.sessions.filter(item=>item.complete).sort((a,b)=>(a.createdAt||'').localeCompare(b.createdAt||''));workspaceTabs.sync(savedTraces);saveWorkspace();renderSavedTraces();}else if(data.requestId===cacheRequest){cacheBusy=false;cacheEntries=data.sessions;renderCaches();$('cache-status').textContent=`${cacheEntries.length} 份快取，共 ${bytes(cacheEntries.reduce((n,s)=>n+s.bytes,0))}。`; }break;
     case 'traceClosed':{
       if(!pendingClose||data.requestId!==pendingClose.requestId)break;
-      const closed=pendingClose;pendingClose=null;const adjacent=workspaceTabs.close(closed.id);saveWorkspace();
+      const closed=pendingClose;pendingClose=null;
+      selections.delete(closed.id);
+      if(comparisonIds.delete(closed.id))manualComparison=false;
+      const adjacent=workspaceTabs.close(closed.id);saveWorkspace();
       if(closed.active){emptyWorkspace();const next=adjacent.find(id=>savedTraces.some(item=>item.id===id&&(!item.busy||item.memory)));if(next){beginLoading('正在切換至相鄰 Trace',false);send('restore',{id:next});}else $('add-traces').focus();}
       else renderSavedTraces();refreshSavedTraces();toast('已關閉分頁，本機快取仍保留。');break;
     }
     case 'comparisonProgress':if(data.requestId===comparisonRequest)$('comparison-status').textContent=`${data.index}/${data.totalTraces} · ${data.name} · 已讀 ${number(data.events)} 筆，符合 ${number(data.matched)} 筆。時間軸仍可操作。`;break;
-    case 'comparison':if(data.requestId===comparisonRequest){comparisonResult=data.result;setComparisonBusy(false);$('comparison-results').innerHTML=comparisonHTML(data.result,{esc,time:formatTime,bytes:memoryBytes,number});$('comparison-status').textContent=`比較完成 · ${data.result.analysisSeconds.toFixed(2)} 秒；點選時間列可開啟該事件。`;$('export-comparison').disabled=false;}break;
+    case 'comparison':if(data.requestId===comparisonRequest){comparisonResult={...data.result,baselineId:data.result.traces[0]?.id};setComparisonBusy(false);
+      if(comparisonSnapshot!==comparisonKey()){invalidateComparison();break;}
+      $('comparison-results').innerHTML=comparisonHTML(data.result,{esc,time:formatTime,bytes:memoryBytes,number});$('comparison-status').textContent=`比較完成 · ${data.result.analysisSeconds.toFixed(2)} 秒；點選時間列可開啟該事件。`;$('export-comparison').disabled=false;}break;
     case 'comparisonCancelled':if(data.requestId===comparisonRequest){setComparisonBusy(false);$('comparison-status').textContent='比較已取消，保存的 Trace 保留。';}break;
     case 'sessionRemoved':refreshSavedTraces();if(data.requestId===cacheRequest){if(data.removed)forgetCaches([data.id]);cacheBusy=false;cacheEntries=data.sessions;renderCaches();$('cache-status').textContent=data.removed?'已清除這份快取。':data.reason==='busy'?'這份快取正在其他分頁使用，已保留。':data.reason==='unsupported'?'此瀏覽器無法安全清理未完成快取，請改用桌面 Chrome／Edge。':`無法清除：${data.message||'請稍後重試'}`;}break;
     case 'unusedCleared':refreshSavedTraces();if(data.requestId===cacheRequest){forgetCaches(data.removed);cacheBusy=false;cacheEntries=data.sessions;renderCaches();$('cache-status').textContent=`已清除 ${data.removed.length} 份；保留目前及使用中／無法清理的 ${data.skipped.length} 份。`;}break;
@@ -176,6 +295,8 @@ function updateInfo(restored=false){
   $('threads-sub').textContent=`${Object.keys(i.phases).length} 種事件類型 · ${number(i.slices)} 筆可視化事件`;
   $('import-time').innerHTML=`${i.importSeconds.toFixed(2)} <em>s</em>`;$('cache-sub').textContent=restored?'已從本機磁碟快取還原':'Worker 解析＋磁碟建索引';
   $('overview-end').textContent=formatTime(i.end-i.start,true);
+  if(!restored||!state.area)$('analysis-scope').value='all';
+  $('search-scope').value='auto';
   $('analysis-group').innerHTML='<option value="all">全部</option>'+allGroups(state.groups).map(group=>`<option value="${esc(group.id)}">${esc(group.label)}${group.id.startsWith('counter-')?' · 數值曲線':''}</option>`).join('');setAnalysisBusy(false);
   renderEventRows($('insights-list'),i.top,'事件持續時間，非獨占 CPU 耗時。',false);
   const phases=Object.entries(i.phases).map(([ph,n])=>`<div class="info-line"><span>ph = ${esc(ph)}</span><span>${number(n)}</span></div>`).join('');
@@ -198,17 +319,18 @@ function tree(obj,depth=0){
     const text=typeof value==='string'?value:JSON.stringify(value);return `<div class="json-leaf"><span class="json-key">${esc(key)}</span><span class="json-value ${address?'address':''}">${esc(text?.length>16000?text.slice(0,16000)+'…（完整內容見原始 JSON）':text)}</span></div>`;
   }).join('')+(entries.length>200?'<p>前 200 個欄位；完整資料請查看原始 JSON。</p>':'');
 }
-function setView(view){const leaving=document.activeElement?.closest?.('.view')?.id;state.view=view;document.body.classList.toggle('timeline-workspace',view==='timeline');document.querySelectorAll('.view').forEach(e=>e.classList.toggle('active',e.id===`${view}-view`));document.querySelectorAll('.nav').forEach(e=>{e.classList.toggle('active',e.dataset.view===view);if(e.dataset.view===view)e.setAttribute('aria-current','page');else e.removeAttribute('aria-current');});$('breadcrumb').textContent=({timeline:'時間軸',events:'事件搜尋',insights:'Trace 分析',info:'Trace 資訊',compare:'Trace 比較'})[view];if(view==='timeline'){measure();requestQuery();}if(view==='events')$('search-input').focus();else if(leaving&&leaving!==`${view}-view`){if(view==='timeline')focusTimeline();else $(`${view}-view`).focus({preventScroll:true});}if(view==='info')renderRuntimeMetrics();}
+function setView(view){const leaving=document.activeElement?.closest?.('.view')?.id;state.view=view;document.body.classList.toggle('timeline-workspace',view==='timeline');document.querySelectorAll('.view').forEach(e=>e.classList.toggle('active',e.id===`${view}-view`));document.querySelectorAll('.nav').forEach(e=>{e.classList.toggle('active',e.dataset.view===view);if(e.dataset.view===view)e.setAttribute('aria-current','page');else e.removeAttribute('aria-current');});$('breadcrumb').textContent=({timeline:'時間軸',events:'事件搜尋',insights:'Trace 分析',info:'Trace 資訊',compare:'Trace 比較'})[view];if(view==='timeline'){measure();requestQuery();}if(view==='events')$('search-input').focus();else if(leaving&&leaving!==`${view}-view`){if(view==='timeline')focusTimeline();else $(`${view}-view`).focus({preventScroll:true});}refreshScopes(view);if(view==='info')renderRuntimeMetrics();}
 function updateLayout(){
   const scroll=$('tracks-scroll'),oldTop=scroll.scrollTop,anchor=state.layout.find(r=>r.y+r.h>oldTop),offset=anchor?oldTop-anchor.y:0;
   const result=makeTrackLayout(state.groups,{collapsed:state.collapsed,filter:state.filter,pins:state.pins,expanded:state.expanded,density:state.density,lanes:state.lanes});state.layout=result.rows;
   const included=new Set(result.rows.flatMap(r=>r.type==='group'?r.trackIds:[r.track.id]));state.tracks=(state.info?.tracks||[]).filter(t=>included.has(t.id));
   $('tracks-space').style.height=`${Math.max(64,result.height)}px`;$('track-labels').style.height=`${result.height}px`;
   const next=anchor&&state.layout.find(r=>r.id===anchor.id);if(next)scroll.scrollTop=next.y+offset;
-  $('track-visible').textContent=`${state.layout.filter(r=>r.type==='track').length} / ${state.tracks.length} 軌道`;
+  const shown=state.layout.filter(r=>r.type==='track').length;
+  $('track-visible').textContent=!state.tracks.length?'沒有符合的軌道':shown?`${shown} / ${state.tracks.length} 軌道`:`${state.layout.length} 組 · ${state.tracks.length} 軌道 · 點選展開`;
   measure();renderLabels();requestQuery();
 }
-function measure(){if(state.view!=='timeline')return;labelWidth=parseInt(getComputedStyle(document.documentElement).getPropertyValue('--label-width'))||250;const rect=$('tracks-scroll').getBoundingClientRect();plotWidth=Math.max(80,rect.width-labelWidth);plotHeight=rect.height;describeDrawer();paint();drawOverview();}
+function measure(){if(state.view!=='timeline')return;labelWidth=parseInt(getComputedStyle(document.documentElement).getPropertyValue('--label-width'))||250;const scroll=$('tracks-scroll');plotWidth=Math.max(1,scroll.clientWidth-labelWidth);plotHeight=scroll.getBoundingClientRect().height;describeDrawer();paint();drawOverview();}
 function visibleLayout(){const top=$('tracks-scroll').scrollTop;return state.layout.filter(r=>r.y+r.h>=top&&r.y<=top+plotHeight);}
 function renderLabels(){
   replaceFocusedContent($('track-labels'),visibleLayout().map(row=>{
@@ -292,10 +414,47 @@ function drawTimeline(){
 function drawOverview(){if(!state.info||state.view!=='timeline')return;const wrap=$('overview-wrap'),w=wrap.clientWidth,h=wrap.clientHeight;if(!w||!h)return;const ctx=canvasSetup($('overview'),w,h),bins=state.info.overview,max=Math.max(...bins,1),dark=document.body.classList.contains('dark');const bw=w/bins.length;
   bins.forEach((n,i)=>{const height=2+Math.pow(n/max,.55)*(h-4);ctx.fillStyle=dark?'#78976b':'#c0d0ad';ctx.fillRect(i*bw,h-height,Math.max(1,bw-1),height);ctx.fillStyle=dark?'#aec29a':'#95af7e';ctx.fillRect(i*bw,h-height,Math.max(1,bw-1),1);});const total=state.info.end-state.info.start;$('overview-window').style.left=`${(state.start-state.info.start)/total*100}%`;$('overview-window').style.width=`${(state.end-state.start)/total*100}%`;}
 function focusTimeline(){if(state.view==='timeline')$('tracks-scroll').focus({preventScroll:true});}
+function keepSelectedVisible(){
+  if(!state.selected||state.view!=='timeline'||$('details').hidden)return;
+  const row=state.layout.find(item=>item.track?.id===state.selected.trackId);
+  if(!row)return;
+  const scroll=$('tracks-scroll');
+  scroll.scrollTop=revealOffset(row,scroll.scrollTop,scroll.clientHeight);
+}
+function quickActions(){
+  const el=$('detail-actions'),d=state.detail;
+  $('copy').disabled=!d;
+  $('focus-selection').disabled=!state.selected&&!state.area;
+  if(state.area){
+    el.innerHTML='<button class="soft-button" data-action="analyze">分析框選區域</button><button class="text-button" data-action="search">搜尋框選</button>';
+  }else if(d){
+    const facts=d.facts||extractArgumentFacts(d.event,extensionHost.argumentSchema);
+    const actions=[];
+    if(facts.ids.tflite!=null)actions.push(['tflite',`同 ID ${facts.ids.tflite}`]);
+    if(facts.ids.flow!=null)actions.push(['flow',`LinkId ${facts.ids.flow}`]);
+    if(facts.memories.length)actions.push(['memory','記憶體']);
+    if(d.links?.keys.length)actions.push(['relations',`關聯 ${d.links.matches.length}`]);
+    el.innerHTML=actions.map(([key,label])=>`<button class="soft-button" data-action="${key}" title="${esc(label)}">${esc(label)}</button>`).join('');
+  }else el.innerHTML='';
+  el.hidden=!el.innerHTML;
+}
+function workspaceReady(ready){
+  document.body.classList.toggle('empty-workspace',!ready);
+  $('empty-state').hidden=ready;
+  $('demo-badge').hidden=!state.info?.source.demo;
+  if(!ready){
+    $('analysis-status').textContent='請先開啟 Trace。';
+    $('search-pages').hidden=true;
+    $('search-results').innerHTML='<p class="empty-state">開啟 Trace 後即可搜尋事件。</p>';
+  }
+  quickActions();
+}
 function setDetailsVisible(visible){const hadFocus=$('details').contains?.(document.activeElement);$('details').hidden=!visible;$('toggle-details').setAttribute('aria-expanded',String(visible));if(!visible&&hadFocus)focusTimeline();}
-function toggleDetails(){setDetailsVisible($('details').hidden);}
-function selectRecord(r,ensureVisible=false){if(!state.info)return;if($('details').contains?.(document.activeElement))focusTimeline();resetRelations();state.selected=r;state.area=null;state.detail=null;state.links=[];state.detailId++;$('selection-heading').textContent=r.label||'事件詳情';$('details-content').innerHTML='<div class="selection-empty">讀取原始事件與位址關聯…</div>';setDetailsVisible(true);$('selection-status').textContent=`已選取 ${String(r.label||'事件').slice(0,160)}，${r.kind===2?'數值 '+formatCounterValue(r.value):'持續 '+formatTime(r.dur||0)}，${trackName(state.info.tracks[r.trackId])}。`;send('detail',{requestId:state.detailId,record:r});if(ensureVisible){const d=Math.max(100,r.dur);if(r.ts<state.start||r.ts+r.dur>state.end)setRange(r.ts-d*.3,r.ts+d*1.4);scrollToTrack(r.trackId);}paint();}
-function clearSelection(){state.detailId++;send('cancelDetail');$('selection-status').textContent='已清除事件選取。';resetRelations();state.selected=null;state.detail=null;state.links=[];state.area=null;$('selection-heading').textContent='目前選取';$('selection-badge').textContent='EVENT DETAILS';$('details-content').innerHTML='<div class="selection-empty">↖ 點選事件查看 args、位址關聯與原始 JSON。</div>';paint();}
+function toggleDetails(){setDetailsVisible($('details').hidden);keepSelectedVisible();}
+function selectRecord(r,ensureVisible=false){if(!state.info)return;if($('details').contains?.(document.activeElement))focusTimeline();resetRelations();if(state.area)resetAreaScope();state.selected=r;state.area=null;state.detail=null;state.links=[];state.detailId++;$('selection-heading').textContent=r.label||'事件詳情';$('details-content').innerHTML='<div class="selection-empty">讀取原始事件與位址關聯…</div>';quickActions();setDetailsVisible(true);
+  if(!ensureVisible)keepSelectedVisible();
+  $('selection-status').textContent=`已選取 ${String(r.label||'事件').slice(0,160)}，${r.kind===2?'數值 '+formatCounterValue(r.value):'持續 '+formatTime(r.dur||0)}，${trackName(state.info.tracks[r.trackId])}。`;send('detail',{requestId:state.detailId,record:r});if(ensureVisible){const d=Math.max(100,r.dur);if(r.ts<state.start||r.ts+r.dur>state.end)setRange(r.ts-d*.3,r.ts+d*1.4);scrollToTrack(r.trackId);}paint();}
+function clearSelection(){state.detailId++;send('cancelDetail');$('selection-status').textContent='已清除事件選取。';resetRelations();state.selected=null;state.detail=null;state.links=[];state.area=null;resetAreaScope();quickActions();$('selection-heading').textContent='目前選取';$('selection-badge').textContent='EVENT DETAILS';$('details-content').innerHTML='<div class="selection-empty">↖ 點選事件查看 args、位址關聯與原始 JSON。</div>';paint();}
 function memoryBytes(value){const n=Number(value);return Number.isSafeInteger(n)?`${number(n)} B`:String(value)+' B';}
 function argumentFactsHTML(event,supplied){
   const facts=supplied||extractArgumentFacts(event,extensionHost.argumentSchema),ids=facts.ids;
@@ -313,7 +472,11 @@ function focusArguments(kind,value){
   $('argument-cross-label').hidden=kind!=='memory';$('argument-cross-process').checked=false;$('include-arguments').checked=true;setView('insights');runAnalysis();
 }
 function renderDetail(focusSelector){
-  const d=state.detail;if(!d||!state.selected)return;const content=$('details-content'),scrollTop=content.scrollTop,openGroups=new Set([...(content.querySelectorAll?.('.relation-group[open]')||[])].map(group=>group.getAttribute('data-relation-group')));const e=d.event,r=state.selected,t=state.info.tracks[r.trackId],name=missingEventName(e)?fallbackEventName(e,t,state.info.processes):e.name;$('selection-heading').textContent=name;$('selection-badge').textContent=r.n>1?`聚合 ${r.n} 筆 · 顯示代表事件`:'EVENT DETAILS';
+  quickActions();
+  const d=state.detail;if(!d||!state.selected)return;const content=$('details-content'),scrollTop=content.scrollTop,openGroups=new Set([...(content.querySelectorAll?.('.relation-group[open]')||[])].map(group=>group.getAttribute('data-relation-group')));const e=d.event,r=state.selected,t=state.info.tracks[r.trackId],name=missingEventName(e)?fallbackEventName(e,t,state.info.processes):e.name;$('selection-heading').textContent=name;
+  $('selection-heading').title=name;
+  if(!r.label)$('selection-status').textContent=`已選取 ${String(name).slice(0,160)}，${r.kind===2?'數值 '+formatCounterValue(r.value):'持續 '+formatTime(r.dur||0)}，${trackName(t)}。`;
+  $('selection-badge').textContent=r.n>1?`聚合 ${r.n} 筆 · 顯示代表事件`:'EVENT DETAILS';
   const extras=Object.fromEntries(Object.entries(e).filter(([key])=>!['name','ph','pid','tid','ts','dur','cat','args'].includes(key)));
   const links=d.links,linkType={address:'位址',symbol:'符號',flow:'Flow'},groups=groupRelationCandidates(state.links,state.info.tracks,state.info.processes),filtered=relationCandidates(),keys=[...new Map(state.links.flatMap(link=>relationAssociations(link).map(item=>[relationKey(item),item]))).entries()];
   const linkHTML=links?.keys.length?`<section class="relation-section"><div class="relation-top"><b>⌁ 位址與事件關聯 <small>${number(links.matches.length)} 筆候選${links.sampled?'（已取樣）':links.capped?'（已達顯示上限）':''}</small></b>
@@ -327,21 +490,121 @@ function renderDetail(focusSelector){
   const summary=[...eventSummary(e),...custom.fields],summaryHTML=summary.length?`<table class="event-fields"><caption>Trace 欄位摘要</caption><tbody>${summary.map(field=>`<tr title="${esc(field.path)}"><th scope="row">${esc(field.label)}</th><td>${esc(field.value)}</td></tr>`).join('')}</tbody></table>`:'';
   $('details-content').innerHTML=`<div class="event-summary"><h3>${esc(name)}</h3><span class="category-badge">${esc(e.cat||'uncategorized')} · ph=${esc(e.ph||'?')}</span><dl>${r.kind===2?`<dt>數值</dt><dd>${esc(formatCounterValue(r.value))}</dd>`:`<dt>持續時間</dt><dd>${formatTime(r.dur||0)}</dd>`}<dt>相對起點</dt><dd>${formatTime(r.ts-state.info.start)}</dd><dt>原始時間戳</dt><dd>${esc(e.ts)} µs</dd><dt>Process</dt><dd>${esc(processName(state.info.processes,e.pid)||e.pid)}</dd><dt>軌道</dt><dd>${esc(t?trackName(t):e.tid)} · ${esc(e.tid)}</dd></dl></div><div>${summaryHTML}${argumentFactsHTML(e,d.facts)}${extensionErrors.map(error=>`<p class="warning">${esc(error.title)}：${esc(error.message)}</p>`).join('')}<details class="arguments-section" open><summary>原始 Arguments · ${Object.keys(e.args||{}).length} 欄位</summary><div class="json-tree">${Object.keys(e.args||{}).length?tree(e.args):'<span class="json-key">此事件沒有 args。</span>'}${Object.keys(extras).length?`<details open><summary>其他原始欄位</summary>${tree(extras)}</details>`:''}${d.endEvent?`<details open><summary>配對的 E 事件</summary>${tree(d.endEvent)}</details>`:''}</div></details><details class="raw-details" open><summary>完整原始 JSON</summary><pre>${esc(d.rawText)}</pre></details></div>${linkHTML}`;content.scrollTop=scrollTop;if(focusSelector)content.querySelector?.(focusSelector)?.focus({preventScroll:true});
 }
-function showArea(start,end,trackIds){state.detailId++;send('cancelDetail');if($('details').contains?.(document.activeElement))focusTimeline();state.selected=null;state.detail=null;state.links=[];state.area={start:Math.min(start,end),end:Math.max(start,end),trackIds};setDetailsVisible(true);$('selection-status').textContent=`已選取 ${formatTime(Math.abs(end-start))} 的時間範圍，${trackIds.length} 條軌道。`;$('selection-heading').textContent='時間範圍';$('selection-badge').textContent='AREA SELECTION';$('details-content').innerHTML=`<div class="event-summary"><h3>${formatTime(state.area.end-state.area.start)}</h3><span class="category-badge">${trackIds.length} 條軌道</span><dl><dt>起點</dt><dd>${formatTime(state.area.start-state.info.start)}</dd><dt>終點</dt><dd>${formatTime(state.area.end-state.info.start)}</dd></dl></div><div><div class="args-header"><b>範圍選取</b></div><p style="font-size:14px;color:var(--muted);line-height:2">按 F 聚焦這段時間。拖曳兩側邊界可以調整範圍。範圍時間是牆鐘時間，不等同於 CPU 耗時。</p><button class="soft-button" id="area-focus">⤢ 聚焦範圍 <kbd>F</kbd></button></div>`;paint();}
-function renderEventRows(element,rows,note,search){
-  element.innerHTML=`<div class="results-note">${esc(note)}</div>`+(rows.length?rows.map((r,i)=>`<button class="event-row" data-result="${i}" data-source="${search?'search':'top'}"><span class="rank">${String(i+1).padStart(2,'0')}</span><span><b>${esc(r.label||state.info?.names?.[r.name]||'')}</b><small>${esc(state.info?.tracks[r.trackId]?.name||'')} · PID ${esc(state.info?.tracks[r.trackId]?.pid)}</small></span><span class="time">${formatTime(r.dur,true)}${!search?`<div class="duration-bar" style="width:${Math.max(2,r.dur/rows[0].dur*100)}%"></div>`:''}</span><span class="time" style="color:var(--muted)">${formatTime(r.ts-state.info.start,true)} ↗</span></button>`).join(''):'<p class="empty-state">沒有符合的事件。試試不同的關鍵字。</p>');
+function resetAreaScope(){
+  for(const id of ['analysis-scope','search-scope'])if($(id).value==='area')$(id).value=id==='analysis-scope'?'all':'auto';
 }
-function navigateRecord(r){setView('timeline');if(state.filter){state.filter='';$('track-filter').value='';updateLayout();}selectRecord(r,true);focusSelection();focusTimeline();}
-function search(){const term=$('search-input').value.trim();if(!state.info||!term)return;state.searchId++;$('cancel-search').hidden=false;searchResults=[];$('search-results').innerHTML='<p class="empty-state">正在背景搜尋磁碟索引；必要時讀取原始名稱…</p>';send('search',{requestId:state.searchId,term});}
+function showArea(start,end,trackIds){
+  if(pointer?.mode==='area'){
+    start=Math.max(state.start,Math.min(state.end,start));
+    end=Math.max(state.start,Math.min(state.end,end));
+  }
+  if(!state.area){
+    $('analysis-scope').value='area';$('analysis-group').value='all';
+    clearArgumentFocus();
+  }state.detailId++;send('cancelDetail');if($('details').contains?.(document.activeElement))focusTimeline();state.selected=null;state.detail=null;state.links=[];state.area={start:Math.min(start,end),end:Math.max(start,end),trackIds};quickActions();setDetailsVisible(true);$('selection-status').textContent=`已選取 ${formatTime(Math.abs(end-start))} 的時間範圍，${trackIds.length} 條軌道。`;$('selection-heading').textContent='時間範圍';$('selection-badge').textContent='AREA SELECTION';$('details-content').innerHTML=`<div class="event-summary"><h3>${formatTime(state.area.end-state.area.start)}</h3><span class="category-badge">${trackIds.length} 條軌道</span><dl><dt>起點</dt><dd>${formatTime(state.area.start-state.info.start)}</dd><dt>終點</dt><dd>${formatTime(state.area.end-state.info.start)}</dd></dl></div><div><div class="args-header"><b>範圍選取</b></div><p style="font-size:14px;color:var(--muted);line-height:2">按 F 聚焦這段時間。拖曳兩側邊界可以調整範圍。範圍時間是牆鐘時間，不等同於 CPU 耗時。</p><button class="soft-button" id="area-focus">⤢ 聚焦範圍 <kbd>F</kbd></button></div>`;paint();}
+function renderEventRows(element,rows,note,search){
+  element.innerHTML=`<div class="results-note">${esc(note)}</div>`+(rows.length?rows.map((r,i)=>`<button class="event-row" data-result="${i}" data-source="${search?'search':'top'}"><span class="rank">${String((search?searchPage*100:0)+i+1).padStart(2,'0')}</span><span><b>${esc(r.label||state.info?.names?.[r.name]||'')}</b><small>${esc(state.info?.tracks[r.trackId]?.name||'')} · PID ${esc(state.info?.tracks[r.trackId]?.pid)}</small></span><span class="time">${formatTime(r.dur,true)}${!search?`<div class="duration-bar" style="width:${Math.max(2,r.dur/rows[0].dur*100)}%"></div>`:''}</span><span class="time" style="color:var(--muted)">${formatTime(r.ts-state.info.start,true)} ↗</span></button>`).join(''):'<p class="empty-state">沒有符合的事件。試試不同的關鍵字。</p>');
+}
+function navigateRecord(r){setView('timeline');if(state.filter&&!state.tracks.some(t=>t.id===r.trackId)){state.filter='';$('track-filter').value='';updateLayout();}selectRecord(r,true);focusSelection();focusTimeline();}
+function scopeText(scope){
+  if(!state.info)return '請先開啟 Trace。';
+  if(!scope)return '請先在時間軸拖曳框選。';
+  if(!scope.trackIds.length)return '沒有符合的軌道，請調整範圍或清除篩選。';
+  return `${scope.trackIds.length} 條軌道 · ${formatTime(scope.start-state.info.start)} — ${formatTime(scope.end-state.info.start)}`;
+}
+function searchScope(){
+  const mode=$('search-scope').value||'auto';
+  return traceScope(state,mode==='auto'?(state.filter?'filter':'all'):mode);
+}
+function searchKey(){
+  return JSON.stringify([state.info?.id,$('search-input').value.trim(),searchScope()]);
+}
+function refreshSearch(){
+  const scope=searchScope();
+  const auto=$('search-scope').value==='auto';
+  $('search-label').textContent=(auto&&state.info?(state.filter?`篩選「${state.filter}」 · `:'完整 Trace · '):'')+scopeText(scope);
+  $('run-search').disabled=!scope?.trackIds.length;
+  if(searchSnapshot&&searchSnapshot!==searchKey()){
+    if(!$('cancel-search').hidden)send('cancelSearch');
+    state.searchId++;
+    searchSnapshot='';searchResults=[];
+    $('cancel-search').hidden=$('search-pages').hidden=true;
+    $('search-results').innerHTML='<p class="empty-state">條件已變更，請重新搜尋。</p>';
+  }
+}
+function search(page=0){
+  const term=$('search-input').value.trim(),scope=searchScope();
+  if(!scope?.trackIds.length||!term){toast(!term?'請輸入事件名稱。':scopeText(scope));return;}
+  const key=searchKey();
+  if(!page||searchSnapshot!==key){page=0;searchCursors=[null];}
+  searchSnapshot=key;searchPage=page;
+  state.searchId++;$('cancel-search').hidden=false;$('search-pages').hidden=true;
+  searchResults=[];$('search-results').innerHTML='<p class="empty-state">正在背景搜尋磁碟索引…</p>';
+  // A full trace may contain instantaneous events exactly at its last timestamp.
+  const bounded=['window','area'].includes($('search-scope').value);
+  send('search',{requestId:state.searchId,term,cursor:searchCursors[page],trackIds:scope.trackIds,
+    ...(bounded?{start:scope.start,end:scope.end}:{})});
+}
+function renderSearchPage(data){
+  $('cancel-search').hidden=true;
+  searchResults=data.results;
+  if(data.next)searchCursors[searchPage+1]=data.next;
+  $('search-prev').disabled=!searchPage;
+  $('search-next').disabled=!data.next;
+  $('search-pages').hidden=!searchPage&&!data.next;
+  $('search-page').textContent=`第 ${searchPage+1} 頁`;
+  const start=searchPage*100,total=start+data.results.length;
+  const note=data.next?`第 ${start+1}–${total} 筆 · 還有更多結果`:`找到 ${number(total)} 筆事件。`;
+  renderEventRows($('search-results'),data.results,note,true);
+  if(state.view==='events')$('search-results').scrollTop=0;
+}
+function analysisScope(){
+  const group=allGroups(state.groups).find(g=>g.id===$('analysis-group').value);
+  return traceScope(state,$('analysis-scope').value,group);
+}
+function analysisKey(){
+  return JSON.stringify([state.info?.id,analysisScope(),$('analysis-threshold').value,$('include-arguments').checked,argumentFocus,$('argument-cross-process').checked]);
+}
+function refreshAnalysis(){
+  const scope=analysisScope();
+  $('scope-preview').textContent=scopeText(scope);
+  if(analysisSnapshot&&analysisSnapshot!==analysisKey()){
+    if(state.analysisBusy)send('cancelAnalysis');
+    state.analysisId++;state.analysis=null;analysisSnapshot='';
+    setAnalysisBusy(false);
+    $('analysis-results').innerHTML='';
+    $('analysis-status').textContent='條件已變更，請重新分析。';
+  }
+  $('run-analysis').disabled=state.analysisBusy||!scope?.trackIds.length;
+}
+function refreshScopes(view){
+  if(view!=='events'&&view!=='insights')return;
+  const select=$(view==='events'?'search-scope':'analysis-scope');
+  const option=select.querySelector?.('option[value="area"]');
+  if(option)option.disabled=!state.area;
+  if(view==='events')refreshSearch();else refreshAnalysis();
+}
+function clearArgumentFocus(){
+  argumentFocus=null;$('argument-focus').textContent='全部事件';
+  $('argument-cross-label').hidden=true;
+  $('argument-cross-process').checked=false;
+}
+function analyzeArea(){
+  if(!state.area)return;
+  clearArgumentFocus();
+  $('analysis-scope').value='area';$('analysis-group').value='all';
+  setView('insights');runAnalysis();
+}
 function setAnalysisBusy(busy){state.analysisBusy=busy;$('run-analysis').disabled=busy||!state.info;$('cancel-analysis').hidden=!busy;$('export-analysis').disabled=busy||!state.analysis;}
 function runAnalysis({memberOffset=0,scopeOverride=null}={}){
-  if(!state.info||state.analysisBusy)return;if(comparisonBusy){toast('請先完成或取消 Trace 比較。');return;}const windowed=$('analysis-scope').value==='window',thresholdUs=Number($('analysis-threshold').value)*1000;
+  if(!state.info||state.analysisBusy)return;if(comparisonBusy){toast('請先完成或取消 Trace 比較。');return;}const thresholdUs=Number($('analysis-threshold').value)*1000;
   if(!Number.isFinite(thresholdUs)||thresholdUs<0){toast('請輸入有效的長事件門檻。');return;}
-  const group=allGroups(state.groups).find(g=>g.id===$('analysis-group').value);let ids=(windowed?state.tracks:state.info.tracks).filter(t=>t.count>0).map(t=>t.id);
-  if(group){const allowed=new Set(group.tracks.map(t=>t.id));ids=ids.filter(id=>allowed.has(id));}if(scopeOverride)ids=scopeOverride.trackIds;
+  const scope=scopeOverride||analysisScope();
+  if(!scope?.trackIds.length){toast(scopeText(scope));return;}
   state.analysisId++;state.analysis=null;$('analysis-results').innerHTML='';setAnalysisBusy(true);$('analysis-status').textContent='正在背景掃描索引，可切回時間軸繼續操作。';
   if(argumentFocus?.kind==='memory')argumentFocus.crossProcess=$('argument-cross-process').checked;
-  send('analysis',{requestId:state.analysisId,start:scopeOverride?.start??(windowed?state.start:state.info.start),end:scopeOverride?.end??(windowed?state.end:state.info.end),trackIds:ids,thresholdUs:scopeOverride?.thresholdUs??thresholdUs,includeArguments:$('include-arguments').checked,argumentFocus,memberOffset});
+  analysisSnapshot=analysisKey();
+  send('analysis',{requestId:state.analysisId,start:scope.start,end:scope.end,trackIds:scope.trackIds,thresholdUs:scopeOverride?.thresholdUs??thresholdUs,includeArguments:$('include-arguments').checked,argumentFocus,memberOffset});
 }
 function renderArgumentReport(data,table){
   if(!data)return '';
@@ -349,7 +612,7 @@ function renderArgumentReport(data,table){
   const groups=(kind,label)=>table(label,['ID','事件數','核心／程序','範圍內累計時間','起點 → 終點','記憶體區段'],data.groups[kind].map(group=>`<tr><th><button class="analysis-name" data-argument-kind="${kind}" data-argument-id="${esc(group.id)}">${esc(group.id)} ↗</button></th><td>${number(group.count)}</td><td>${esc(group.cores.length?'核心 '+group.cores.join(', '):'PID '+group.pids.join(', '))}</td><td>${formatTime(group.totalUs,true)}</td><td>${formatTime(group.start-state.info.start,true)} → ${formatTime(group.end-state.info.start,true)}</td><td>${number(group.memories)}</td></tr>`));
   const order={before:'在來源之前',after:'在來源之後','overlap-time':'時間重疊',unknown:'時序未知'};
   const matches=data.focus?table(`符合事件 · ${data.matched?data.memberOffset+1:0}–${Math.min(data.matched,data.memberOffset+data.members.length)} / ${number(data.matched)}`,['事件','程序／核心','TfliteID／LinkId','來源起點','比對依據'],data.members.map((member,i)=>`<tr><th><button class="analysis-name" data-argument-member="${i}">${esc(member.record.label)} ↗</button></th><td>${esc(member.pid)}${member.core!==null?' / c'+esc(member.core):''}</td><td>${esc(member.ids.tflite??'—')} / ${esc(member.ids.flow??'—')}</td><td>${formatTime(member.record.ts-state.info.start,true)}</td><td>${member.matches.map(match=>match.kind==='same-id'?esc(match.path):`${match.kind==='same'?'同範圍':'重疊'} ${esc(memoryBytes(match.bytes))} · ${esc(match.location)} · ${esc(order[match.order])}${match.direction==='output-input'?' · 來源輸出→候選輸入':match.direction==='input-output'?' · 候選輸出→來源輸入':''}`).join('<br>')}</td></tr>`))+`<div class="argument-actions">${data.memberOffset?`<button class="soft-button" data-argument-page="${Math.max(0,data.memberOffset-100)}">上一頁</button>`:''}${data.hasMore?`<button class="soft-button" data-argument-page="${data.memberOffset+100}">下一頁（背景掃描）</button>`:''}<small>依索引掃描順序列出，每頁 100 筆；可縮小時間範圍與群組。</small></div>`:'';
-  return `<section class="argument-report"><h2>事件 Args 分析</h2><p><b>${esc(title)}</b> · 已讀 ${number(data.events)} 個事件、${number(data.withIds)} 筆帶識別欄位、${number(data.memoryRanges)} 個記憶體區段 · ${data.reused?`已使用分析快取（原掃描 ${data.analysisSeconds.toFixed(2)} 秒）`:`${data.analysisSeconds.toFixed(2)} 秒`}</p>${data.truncatedFacts||data.conflicts||data.warnings||data.omittedGroupEvents||data.omittedLocationRanges?`<p class="warning">解析達上限 ${number(data.truncatedFacts)} 筆；欄位不一致 ${number(data.conflicts)} 項；記憶體警示 ${number(data.warnings)} 項；超出彙整上限 ${number(data.omittedGroupEvents)} 筆識別欄位／${number(data.omittedLocationRanges)} 個區段。</p>`:''}<p class="analysis-note">${data.notes.map(esc).join(' ')}${data.focus?' 下方分組與記憶體統計僅包含符合條件的事件。':''}</p>${matches}${groups('tflite','同 TfliteID 事件集合 · 前 100 組')}${groups('flow','同 LinkId 事件集合 · 前 100 組')}${table('MemoryRanges 彙整 · 前 100 組',['程序／核心','記憶體空間','區段數','輸入／輸出','宣告 Size 累計（含重用）','Size 不符'],data.locations.slice(0,100).map(location=>`<tr><th>${esc(location.pid)}${location.core!==''?' / c'+esc(location.core):''}</th><td>${esc(location.space)}</td><td>${number(location.count)}</td><td>${number(location.inputs)} / ${number(location.outputs)}</td><td>${esc(memoryBytes(location.declaredBytes))}</td><td>${number(location.sizeMismatches)}</td></tr>`))}</section>`;
+  return `<section class="argument-report" tabindex="-1"><h2>${data.focus?'符合條件 · '+number(data.matched)+' 筆事件':'事件 Args 分析'}</h2><p><b>${esc(title)}</b> · 已讀 ${number(data.events)} 個事件、${number(data.withIds)} 筆帶識別欄位、${number(data.memoryRanges)} 個記憶體區段 · ${data.reused?`已使用分析快取（原掃描 ${data.analysisSeconds.toFixed(2)} 秒）`:`${data.analysisSeconds.toFixed(2)} 秒`}</p>${data.truncatedFacts||data.conflicts||data.warnings||data.omittedGroupEvents||data.omittedLocationRanges?`<p class="warning">解析達上限 ${number(data.truncatedFacts)} 筆；欄位不一致 ${number(data.conflicts)} 項；記憶體警示 ${number(data.warnings)} 項；超出彙整上限 ${number(data.omittedGroupEvents)} 筆識別欄位／${number(data.omittedLocationRanges)} 個區段。</p>`:''}<details class="comparison-notes"><summary>欄位判讀與限制</summary><p class="analysis-note">${data.notes.map(esc).join(' ')}${data.focus?' 下方分組與記憶體統計僅包含符合條件的事件。':''}</p></details>${matches}${groups('tflite','同 TfliteID 事件集合 · 前 100 組')}${groups('flow','同 LinkId 事件集合 · 前 100 組')}${table('MemoryRanges 彙整 · 前 100 組',['程序／核心','記憶體空間','區段數','輸入／輸出','宣告 Size 累計（含重用）','Size 不符'],data.locations.slice(0,100).map(location=>`<tr><th>${esc(location.pid)}${location.core!==''?' / c'+esc(location.core):''}</th><td>${esc(location.space)}</td><td>${number(location.count)}</td><td>${number(location.inputs)} / ${number(location.outputs)}</td><td>${esc(memoryBytes(location.declaredBytes))}</td><td>${number(location.sizeMismatches)}</td></tr>`))}</section>`;
 }
 function renderAnalysis(){
   const result=state.analysis;if(!result)return;
@@ -360,18 +623,34 @@ function renderAnalysis(){
   }).filter(g=>g.count||g.samples).sort((a,b)=>b.totalUs-a.totalUs);
   const table=(heading,columns,rows)=>`<section class="analysis-section"><h3>${heading}</h3><div class="analysis-table-wrap"><table class="analysis-table"><thead><tr>${columns.map(c=>`<th scope="col">${c}</th>`).join('')}</tr></thead><tbody>${rows.length?rows.join(''):`<tr><td colspan="${columns.length}">這個範圍沒有符合資料。</td></tr>`}</tbody></table></div></section>`;
   const extensions=[...(result.extensions||[]),...(result.extensionErrors||[]).map(error=>({...error,status:'error'}))];
-  $('analysis-results').innerHTML=`<div class="analysis-stats"><div><span>區段數量</span><strong>${number(result.complete)}</strong><small>另有 ${number(result.markers)} 標記／${number(result.counters)} 數值樣本</small></div><div><span>累計區段時間（含重疊）</span><strong>${formatTime(result.totalUs,true)}</strong><small>不等於使用率或 self time</small></div><div><span>達門檻的長事件</span><strong>${number(result.longEvents)}</strong><small>最長 ${formatTime(result.maxUs,true)}</small></div><div><span>P95 近似上界</span><strong>≈ ${formatTime(result.p95UpperUs,true)}</strong><small>對數分桶估計</small></div></div><p class="analysis-note">${result.notes.map(esc).join(' ')}</p>`+
+  const focused=result.arguments?.focus;
+  const argumentsHTML=renderArgumentReport(result.arguments,table);
+  $('analysis-results').innerHTML=(focused?argumentsHTML+'<h2>所選範圍的全部事件（不套用 Args 條件）</h2>':'')+`<div class="analysis-stats"><div><span>區段數量</span><strong>${number(result.complete)}</strong><small>另有 ${number(result.markers)} 標記／${number(result.counters)} 數值樣本</small></div><div><span>累計區段時間（含重疊）</span><strong>${formatTime(result.totalUs,true)}</strong><small>不等於使用率或 self time</small></div><div><span>達門檻的長事件</span><strong>${number(result.longEvents)}</strong><small>最長 ${formatTime(result.maxUs,true)}</small></div><div><span>P95 近似上界</span><strong>≈ ${formatTime(result.p95UpperUs,true)}</strong><small>對數分桶估計</small></div></div><p class="analysis-note">${result.notes.map(esc).join(' ')}</p>`+
     table('各核心／程序', ['群組','區段數','數值樣本','累計時間（含重疊）'],groups.slice(0,100).map(g=>`<tr><th scope="row">${esc(g.label)}</th><td>${number(g.count)}</td><td>${number(g.samples)}</td><td>${formatTime(g.totalUs,true)}</td></tr>`))+
     table('事件名稱排行 · 前 100 筆',['事件名稱','次數','累計時間','平均','最長'],result.byName.map((row,i)=>`<tr><th scope="row"><button class="analysis-name" data-analysis-name="${i}" title="搜尋此事件">${esc(row.label)} ↗</button></th><td>${number(row.count)}</td><td>${formatTime(row.totalUs,true)}</td><td>${formatTime(row.averageUs,true)}</td><td>${formatTime(row.maxUs,true)}</td></tr>`))+
     table('最長區段定位 · 前 50 筆',['事件','來源軌道','範圍內持續時間','起點'],result.longest.map((item,i)=>`<tr><th scope="row"><button class="analysis-name" data-analysis-record="${i}">${esc(item.record.label)} ↗</button></th><td>${esc(trackName(state.info.tracks[item.record.trackId]))}</td><td>${formatTime(item.clippedUs,true)}</td><td>${formatTime(item.record.ts-state.info.start,true)}</td></tr>`))+
     table('各軌道累計時間 · 前 100 筆',['軌道','區段數','累計時間','最長'],result.tracks.slice(0,100).map(row=>`<tr><th scope="row">${esc(trackName(state.info.tracks[row.trackId]))}</th><td>${number(row.count)}</td><td>${formatTime(row.totalUs,true)}</td><td>${formatTime(row.maxUs,true)}</td></tr>`))+
-    renderArgumentReport(result.arguments,table)+extensions.map(extension=>`<section class="analysis-section"><h3>${esc(extension.title)}</h3>${extension.status==='error'?`<p class="warning">擴充失敗：${esc(extension.message)}</p>`:`<p class="analysis-note">${esc(extension.summary)}</p><table class="event-fields"><tbody>${extension.rows.map(row=>`<tr><th>${esc(row.label)}</th><td>${esc(row.value)}</td></tr>`).join('')}</tbody></table>`}</section>`).join('');
+    (focused?'':argumentsHTML)+extensions.map(extension=>`<section class="analysis-section"><h3>${esc(extension.title)}</h3>${extension.status==='error'?`<p class="warning">擴充失敗：${esc(extension.message)}</p>`:`<p class="analysis-note">${esc(extension.summary)}</p><table class="event-fields"><tbody>${extension.rows.map(row=>`<tr><th>${esc(row.label)}</th><td>${esc(row.value)}</td></tr>`).join('')}</tbody></table>`}</section>`).join('');
+  if(focused&&state.view==='insights'){
+    const report=$('analysis-results').querySelector?.('.argument-report');
+    report?.focus({preventScroll:true});
+    report?.scrollIntoView({block:'start'});
+  }
 }
 $('analysis-form').onsubmit=e=>{e.preventDefault();runAnalysis();};
-$('clear-argument-focus').onclick=()=>{argumentFocus=null;$('argument-focus').textContent='全部事件';$('argument-cross-label').hidden=true;};
+$('clear-argument-focus').onclick=()=>{clearArgumentFocus();refreshAnalysis();};
+$('analysis-form').addEventListener('input',()=>{
+  if(!$('include-arguments').checked)clearArgumentFocus();
+  refreshAnalysis();
+});
+$('argument-cross-process').onchange=refreshAnalysis;
+$('search-scope').onchange=refreshSearch;
+$('search-input').oninput=refreshSearch;
+$('search-prev').onclick=()=>search(searchPage-1);
+$('search-next').onclick=()=>search(searchPage+1);
 $('cancel-analysis').onclick=()=>{send('cancelAnalysis');$('analysis-status').textContent='正在取消分析…';};
-$('analysis-results').onclick=e=>{const group=e.target.closest('[data-argument-kind]'),member=e.target.closest('[data-argument-member]'),page=e.target.closest('[data-argument-page]');if(group){focusArguments(group.dataset.argumentKind,group.dataset.argumentId);return;}if(member){const record=state.analysis?.arguments?.members[Number(member.dataset.argumentMember)]?.record;if(record)navigateRecord(record);return;}if(page&&state.analysis?.arguments){const previous=state.analysis;argumentFocus=previous.arguments.focus;$('include-arguments').checked=true;runAnalysis({memberOffset:Number(page.dataset.argumentPage),scopeOverride:previous.scope});return;}const record=e.target.closest('[data-analysis-record]'),name=e.target.closest('[data-analysis-name]');if(record){const r=state.analysis?.longest[Number(record.dataset.analysisRecord)]?.record;if(r)navigateRecord(r);}else if(name){const label=state.analysis?.byName[Number(name.dataset.analysisName)]?.label;if(label){setView('events');$('search-input').value=label;search();}}};
-$('export-analysis').onclick=()=>{if(!state.analysis)return;const blob=new Blob([JSON.stringify({version:1,source:state.info.source,...state.analysis},null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),link=document.createElement('a');link.href=url;link.download='trace-analysis.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
+$('analysis-results').onclick=e=>{const group=e.target.closest('[data-argument-kind]'),member=e.target.closest('[data-argument-member]'),page=e.target.closest('[data-argument-page]');if(group){focusArguments(group.dataset.argumentKind,group.dataset.argumentId);return;}if(member){const record=state.analysis?.arguments?.members[Number(member.dataset.argumentMember)]?.record;if(record)navigateRecord(record);return;}if(page&&state.analysis?.arguments){const previous=state.analysis;argumentFocus=previous.arguments.focus;$('include-arguments').checked=true;runAnalysis({memberOffset:Number(page.dataset.argumentPage),scopeOverride:previous.scope});return;}const record=e.target.closest('[data-analysis-record]'),name=e.target.closest('[data-analysis-name]');if(record){const r=state.analysis?.longest[Number(record.dataset.analysisRecord)]?.record;if(r)navigateRecord(r);}else if(name){const label=state.analysis?.byName[Number(name.dataset.analysisName)]?.label;if(label){setView('events');$('search-input').value=label;$('search-scope').value='all';refreshSearch();search();}}};
+$('export-analysis').onclick=()=>{refreshAnalysis();if(!state.analysis)return;const blob=new Blob([JSON.stringify({version:1,source:state.info.source,...state.analysis},null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),link=document.createElement('a');link.href=url;link.download='trace-analysis.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
 function localPoint(e){const r=$('timeline').getBoundingClientRect();return {x:e.clientX-r.left,y:e.clientY-r.top};}
 $('timeline').addEventListener('pointerdown',e=>{
   if(!state.info||e.button!==0)return;$('tracks-scroll').focus({preventScroll:true});const p=localPoint(e);
@@ -405,16 +684,43 @@ $('track-labels').addEventListener('mousedown',e=>{if(e.detail===1)heightPointer
 $('track-labels').addEventListener('click',e=>{const height=e.target.closest('[data-track-toggle]');if(height){const id=Number(height.dataset.trackToggle);if(e.detail>0)heightPointerClick=id;if(!(e.detail>1))toggleTrackHeight(id);return;}const group=e.target.closest('[data-group]');if(group){toggleGroup(group.dataset.group);return;}const pin=e.target.closest('[data-pin]');if(pin){const id=Number(pin.dataset.pin);runtimeMetrics.intent();if(state.pins.has(id))state.pins.delete(id);else state.pins.add(id);updateLayout();$('tracks-scroll').scrollTop=0;}});
 $('track-labels').addEventListener('dblclick',e=>{if(e.target.closest('button'))return;const label=e.target.closest('[data-track]');if(label){const id=Number(label.dataset.track);if(heightPointerClick===id){heightPointerClick=null;return;}toggleTrackHeight(id);}});
 $('track-filter').addEventListener('input',e=>{runtimeMetrics.intent();state.filter=e.target.value;updateLayout();});$('reset-filter').onclick=()=>{runtimeMetrics.intent();$('track-filter').value='';state.filter='';updateLayout();};
-document.querySelectorAll('.nav').forEach(e=>e.onclick=()=>{setView(e.dataset.view);if(innerWidth<=900)applySidebar(true);});
+document.querySelectorAll('.nav').forEach(e=>e.onclick=()=>{if(e.dataset.view==='compare')openComparison();else setView(e.dataset.view);if(innerWidth<=900)applySidebar(true);});
+$('empty-open').onclick=()=>$('file').click();
+$('empty-restore').onclick=()=>$('storage').click();
+$('empty-demo').onclick=loadDemo;
+$('detail-actions').onclick=e=>{
+  const action=e.target.closest('[data-action]')?.dataset.action;
+  if(action==='analyze')analyzeArea();
+  else if(action==='search'){$('search-scope').value='area';setView('events');}
+  else if(action==='relations'){
+    const content=$('details-content'),section=content.querySelector('.relation-section');
+    if(section){
+      content.scrollTop+=section.getBoundingClientRect().top-content.getBoundingClientRect().top;
+      section.querySelector('select')?.focus({preventScroll:true});
+    }
+  }else if(action)focusArguments(action);
+};
 $('open').onclick=()=>$('file').click();$('file').onchange=e=>{loadFiles(e.target.files);e.target.value='';};$('demo').onclick=loadDemo;
 $('add-traces').onclick=()=>$('file').click();$('trace-tabs').onclick=e=>{const close=e.target.closest('[data-trace-close]');if(close?.dataset.traceClose){closeTraceTab(close.dataset.traceClose);return;}const tab=e.target.closest('[data-trace-open]');if(tab)openSavedTrace(tab.dataset.traceOpen);};
 $('open-comparison').onclick=openComparison;$('refresh-traces').onclick=refreshSavedTraces;
 $('trace-cache-limit').value=String(cacheLimit);$('trace-cache-limit').onchange=e=>{if(comparisonBusy){e.target.value=String(cacheLimit);toast('請先完成或取消比較。');return;}cacheLimit=Number(e.target.value);try{localStorage.setItem('trace-studio-cache-limit',String(cacheLimit));}catch{}send('cachePolicy',{limitMB:cacheLimit});refreshSavedTraces();};
-$('comparison-sources').onchange=e=>{const id=e.target.dataset.comparisonId;if(!id)return;if(e.target.checked){if([...comparisonIds].filter(id=>savedTraces.some(item=>item.id===id)).length>=3){e.target.checked=false;toast('最多比較三份 Trace。');return;}comparisonIds.add(id);}else comparisonIds.delete(id);};
-$('comparison-form').onsubmit=e=>{e.preventDefault();if(comparisonBusy||importing||pendingClose)return;if(state.analysisBusy){toast('請先完成或取消 Trace 分析。');return;}const ids=[...comparisonIds].filter(id=>savedTraces.some(item=>item.id===id));if(ids.length<2||ids.length>3){toast('請選擇 2–3 份 Trace。');return;}saveTraceView();const scopes={};if($('comparison-range').value==='saved')for(const id of ids){const view=traceViews.get(id);if(!view){toast('請先開啟各份 Trace 並調整要比較的時間範圍。');return;}scopes[id]={start:view.start,end:view.end};}comparisonResult=null;setComparisonBusy(true);$('comparison-results').innerHTML='';$('comparison-status').textContent='正在背景比較，可切回時間軸繼續操作。';send('compare',{requestId:++comparisonRequest,ids,scopes,sourceNames:Object.fromEntries(savedTraces.map(item=>[item.id,item.name])),tfliteId:$('comparison-id').value});};
+$('comparison-sources').onchange=e=>{const id=e.target.dataset.comparisonId;if(!id)return;if(e.target.checked){if([...comparisonIds].filter(id=>savedTraces.some(item=>item.id===id)).length>=3){e.target.checked=false;toast('最多比較三份 Trace。');return;}comparisonIds.add(id);}else comparisonIds.delete(id);
+  manualComparison=true;
+  invalidateComparison();comparisonControls();
+};
+$('comparison-base').onchange=e=>{
+  const id=e.target.value;
+  if(!comparisonIds.has(id))return;
+  comparisonIds=new Set([id,...comparisonIds]);manualComparison=true;
+  invalidateComparison();comparisonControls();
+};
+$('comparison-reset').onclick=()=>{manualComparison=false;renderSavedTraces();};
+$('comparison-id').oninput=invalidateComparison;
+$('comparison-range').onchange=invalidateComparison;
+$('comparison-form').onsubmit=e=>{e.preventDefault();if(comparisonBusy||importing||pendingClose)return;if(state.analysisBusy){toast('請先完成或取消 Trace 分析。');return;}const ids=[...comparisonIds].filter(id=>savedTraces.some(item=>item.id===id));if(ids.length<2||ids.length>3){toast('請選擇 2–3 份 Trace。');return;}saveTraceView();const scopes={};if($('comparison-range').value==='saved')for(const id of ids){const view=traceViews.get(id);if(!view){toast('請先開啟各份 Trace 並調整要比較的時間範圍。');return;}scopes[id]={start:view.start,end:view.end};}comparisonSnapshot=comparisonKey();comparisonResult=null;setComparisonBusy(true);$('comparison-results').innerHTML='';$('comparison-status').textContent='正在背景比較，可切回時間軸繼續操作。';send('compare',{requestId:++comparisonRequest,ids,scopes,sourceNames:Object.fromEntries(savedTraces.map(item=>[item.id,item.name])),tfliteId:$('comparison-id').value});};
 $('cancel-comparison').onclick=()=>send('cancelAnalysis');
-$('comparison-results').onclick=e=>{const operator=e.target.closest('[data-compare-id]');if(operator){$('comparison-id').value=operator.dataset.compareId;$('comparison-form').onsubmit({preventDefault(){}});return;}const button=e.target.closest('[data-compare-member]');if(!button||!comparisonResult)return;const [traceIndex,memberIndex]=button.dataset.compareMember.split(':').map(Number),trace=comparisonResult.traces[traceIndex],record=trace?.members?.[memberIndex]?.record;if(record)openSavedTrace(trace.id,record);};
-$('export-comparison').onclick=()=>{if(!comparisonResult)return;const url=URL.createObjectURL(new Blob([JSON.stringify(comparisonResult,null,2)],{type:'application/json'})),link=document.createElement('a');link.href=url;link.download='trace-comparison.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
+$('comparison-results').onclick=e=>{const operator=e.target.closest('[data-compare-id]');if(operator){$('comparison-id').value=operator.dataset.compareId;invalidateComparison();$('comparison-form').onsubmit({preventDefault(){}});return;}const button=e.target.closest('[data-compare-member]');if(!button||!comparisonResult)return;const [traceIndex,memberIndex]=button.dataset.compareMember.split(':').map(Number),trace=comparisonResult.traces[traceIndex],record=trace?.members?.[memberIndex]?.record;if(record)openSavedTrace(trace.id,record);};
+$('export-comparison').onclick=()=>{invalidateComparison();if(!comparisonResult)return;const url=URL.createObjectURL(new Blob([JSON.stringify(comparisonResult,null,2)],{type:'application/json'})),link=document.createElement('a');link.href=url;link.download='trace-comparison.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
 window.addEventListener('pagehide',saveTraceView);
 $('runtime-toggle').onclick=()=>{if(runtimeMetrics.enabled)runtimeMetrics.stop();else runtimeMetrics.start();renderRuntimeMetrics();};
 $('runtime-reset').onclick=()=>{runtimeMetrics.reset();renderRuntimeMetrics();};
@@ -485,6 +791,7 @@ document.addEventListener('keydown',e=>{
 });
 let dragDepth=0;document.addEventListener('dragenter',e=>{if(e.dataTransfer.types.includes('Files')){e.preventDefault();dragDepth++;$('dropzone').hidden=false;}});document.addEventListener('dragover',e=>{if(e.dataTransfer.types.includes('Files'))e.preventDefault();});document.addEventListener('dragleave',()=>{if(--dragDepth<=0){dragDepth=0;$('dropzone').hidden=true;}});document.addEventListener('drop',e=>{e.preventDefault();dragDepth=0;$('dropzone').hidden=true;if(importing){toast('請先完成或取消目前的匯入。');return;}loadFiles(e.dataTransfer.files);});
 new PerfettoNavigation($('timeline'),{pan:px=>pan(px/plotWidth),zoom:(x,ratio)=>zoom(Math.max(.01,1-ratio),x===null?.5:Math.max(0,Math.min(1,x/plotWidth))),editable:e=>state.view!=='timeline'||!state.info||!!document.querySelector('dialog[open]')||/INPUT|TEXTAREA|SELECT/.test(e.target.tagName)||e.target.isContentEditable});
+new ResizeObserver(revealActiveTab).observe($('trace-tabs'));
 new ResizeObserver(()=>{measure();renderLabels();requestQuery();}).observe($('tracks-scroll'));
 try{if(localStorage.getItem('trace-studio-theme')==='dark')document.body.classList.add('dark');if(localStorage.getItem('trace-studio-density')==='comfortable')state.density='comfortable';applySidebar(localStorage.getItem('trace-studio-sidebar')!=='expanded');}catch{}$('theme').setAttribute('aria-pressed',String(document.body.classList.contains('dark')));applyDensity();
 startWorker();const last=(()=>{try{return localStorage.getItem('trace-studio-session');}catch{return null;}})();if(last&&(workspaceTabs.ids===null||workspaceTabs.ids.includes(last))){beginLoading('從本機索引還原');send('restore',{id:last});}else if(workspaceTabs.ids!==null){emptyWorkspace();refreshSavedTraces();}else loadDemo();

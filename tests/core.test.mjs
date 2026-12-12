@@ -215,3 +215,23 @@ test('cooperative relation lookup yields, cancels, and returns the same verified
   const result=await links.findAsync(events[790],record,undefined,{timeBudgetMs:0,yieldNow:async()=>{yields++;},onProgress:()=>progress++});assert(yields>1);assert.equal(yields,progress);assert.deepEqual(result,links.find(events[790],record));
   let cancelled=false;await assert.rejects(links.findAsync(events[790],record,undefined,{timeBudgetMs:0,cancelled:()=>cancelled,yieldNow:async()=>{cancelled=true;}}),{name:'AbortError'});assert.deepEqual(await links.findAsync(events[790],record),result);
 });
+
+test('search pages preserve tied records across tracks and apply half-open intervals',async()=>{
+  const {db}=build(Array.from({length:240},(_,i)=>({ph:'X',pid:1,tid:Math.floor(i/60),ts:10,dur:4,name:'same'})));
+  const pages=[];
+  let cursor;
+  do{
+    const page=await db.search('same',100,()=>{},{cursor});
+    pages.push(page.results);
+    cursor=page.next;
+  }while(cursor&&pages.length<5);
+  assert.deepEqual(pages.map(p=>p.length),[100,100,40]);
+  assert.equal(new Set(pages.flat().map(r=>r.offset)).size,240);
+  const scoped=(start,end)=>db.search('same',60,()=>{},{start,end,trackIds:[2]});
+  const hit=await scoped(13,16);
+  assert.equal(hit.results.length,60);assert(hit.results.every(r=>r.trackId===2));
+  assert.equal(hit.capped,false);
+  assert.equal((await scoped(14,16)).results.length,0);
+  assert.equal((await scoped(8,10)).results.length,0);
+  await assert.rejects(db.search('same',10,()=>{},{cursor:[-1,0,0]}),/搜尋範圍/);
+});

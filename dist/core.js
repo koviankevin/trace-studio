@@ -371,17 +371,33 @@ export class TraceIndex {
       const bytes=new Uint8Array(length);let n=0;while(n<length){const got=this.raw.handle.read(bytes.subarray(n),{at:at+n});if(!got)throw Error('事件讀取失敗');n+=got;}return decoder.decode(bytes);};
     const rawText=read(r.offset,r.length);return {event:JSON.parse(rawText),rawText,endEvent:r.endLength?JSON.parse(read(r.endOffset,r.endLength)):null};
   }
-  async search(term,limit=100,progress=()=>{},{cancelled=()=>false,yieldNow=()=>new Promise(resolve=>setTimeout(resolve,0)),timeBudgetMs=8}={}) {
+  async search(term,limit=100,progress=()=>{},{trackIds,start=-Infinity,end=Infinity,cursor,cancelled=()=>false,yieldNow=()=>new Promise(resolve=>setTimeout(resolve,0)),timeBudgetMs=8}={}) {
     if(typeof term!=='string'||term.length>4096||!Number.isInteger(limit)||limit<1||limit>1000||!Number.isFinite(timeBudgetMs)||timeBudgetMs<0||timeBudgetMs>50)throw Error('搜尋條件無效（關鍵字上限 4,096 字元）');
     const abort=()=>{if(cancelled()){const error=Error('搜尋已取消');error.name='AbortError';throw error;}};abort();
     const needle=term.toLocaleLowerCase(),ids=new Set();let lastYield=performance.now();
     for(let i=0;i<this.names.length;i++){if(this.names[i].toLocaleLowerCase().includes(needle))ids.add(i);if(!(i%256)&&performance.now()-lastYield>=timeBudgetMs){progress(0);await yieldNow();abort();lastYield=performance.now();}}
     const results=[];let scanned=0;
-    for(const t of this.tracks){for(const bi of t.blocks){const b=this.blocks[bi],v=this.readBlock(b);
+    // Resume at an exact record, including ties and multiple blocks of a single track.
+    const allowed=trackIds==null?null:new Set(trackIds);
+    const [firstTrack,firstBlock,firstRow]=cursor??[0,0,0];
+    if(![firstTrack,firstBlock,firstRow].every(n=>Number.isSafeInteger(n)&&n>=0)||!(start<end))throw Error('搜尋範圍無效');
+    for(let ti=firstTrack;ti<this.tracks.length;ti++){
+      const t=this.tracks[ti];
+      if(allowed&&!allowed.has(t.id))continue;
+      for(let block=ti===firstTrack?firstBlock:0;block<t.blocks.length;block++){
       abort();
+      const b=this.blocks[t.blocks[block]];
+      if(b.start>=end||b.end<start)continue;
+      const v=this.readBlock(b);
       const identityMatches=this.legacyNames&&fallbackEventName({},t,this.processes).toLocaleLowerCase().includes(needle);
-      for(let i=0;i<b.count;i++){const r=readRecord(v,i*RECORD),readSource=r.name===0||!this.fullNamesVersion&&(this.names[r.name]?.length||0)>=160;scanned++;
-        if(readSource||ids.has(r.name)||identityMatches){const full=readSource?this.sourceName(r,t.id):this.legacyNameCandidate(r.name,t)?this.displayName(r,t.id):this.names[r.name];if(full.toLocaleLowerCase().includes(needle)){results.push({...r,label:previewName(full),trackId:t.id});if(results.length>=limit)return {results,capped:true,scanned};}}
+      for(let i=ti===firstTrack&&block===firstBlock?firstRow:0;i<b.count;i++){const r=readRecord(v,i*RECORD),readSource=r.name===0||!this.fullNamesVersion&&(this.names[r.name]?.length||0)>=160;scanned++;
+        if(r.ts<end&&(r.dur>0?r.ts+r.dur>start:r.ts>=start)&&(readSource||ids.has(r.name)||identityMatches)){
+          const full=readSource?this.sourceName(r,t.id):this.legacyNameCandidate(r.name,t)?this.displayName(r,t.id):this.names[r.name];
+          if(full.toLocaleLowerCase().includes(needle)){
+            if(results.length===limit)return {results,capped:true,scanned,next:[ti,block,i]};
+            results.push({...r,label:previewName(full),trackId:t.id});
+          }
+        }
         if((readSource||!(scanned%256))&&performance.now()-lastYield>=timeBudgetMs){progress(scanned);await yieldNow();abort();lastYield=performance.now();}
       }
     }}

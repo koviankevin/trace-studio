@@ -132,7 +132,17 @@ test('application startup and file selection reach the loaded timeline',async()=
     elements.get('comparison-id').value='7';elements.get('comparison-form').onsubmit({preventDefault(){}});
     await until(()=>elements.get('comparison-status').textContent.startsWith('比較完成'));
     assert(elements.get('comparison-results').innerHTML.includes('before.json'));assert(elements.get('comparison-results').innerHTML.includes('after.json'));assert(elements.get('comparison-results').innerHTML.includes('100.0%'));
-    elements.get('comparison-id').value='';elements.get('comparison-form').onsubmit({preventDefault(){}});await until(()=>elements.get('comparison-status').textContent.startsWith('比較完成'));assert(elements.get('comparison-results').innerHTML.includes('圖版本比較'));assert(elements.get('comparison-results').innerHTML.includes('data-compare-id="7"'));
+    assert.equal(elements.get('export-comparison').disabled,false);
+    elements.get('comparison-base').onchange({target:{value:second}});
+    assert.equal(elements.get('export-comparison').disabled,true);
+    assert.equal(elements.get('comparison-results').innerHTML,'');
+    elements.get('comparison-base').onchange({target:{value:first}});
+    elements.get('comparison-form').onsubmit({preventDefault(){}});
+    await until(()=>elements.get('comparison-status').textContent.startsWith('比較完成'));
+    elements.get('comparison-id').value='';elements.get('comparison-id').oninput();
+    assert.equal(elements.get('export-comparison').disabled,true);
+    assert.equal(elements.get('comparison-results').innerHTML,'');
+    elements.get('comparison-form').onsubmit({preventDefault(){}});await until(()=>elements.get('comparison-status').textContent.startsWith('比較完成'));assert(elements.get('comparison-results').innerHTML.includes('圖版本比較'));assert(elements.get('comparison-results').innerHTML.includes('data-compare-id="7"'));
     elements.get('comparison-results').onclick({target:{closest:selector=>selector==='[data-compare-id]'?{dataset:{compareId:'7'}}:null}});await until(()=>elements.get('comparison-status').textContent.startsWith('比較完成'));assert(elements.get('comparison-results').innerHTML.includes('TfliteID 7'));
     elements.get('comparison-results').onclick({target:{closest:selector=>selector==='[data-compare-member]'?{dataset:{compareMember:'0:0'}}:null}});
     await until(()=>elements.get('file-name').textContent==='before.json'&&elements.get('selection-heading').textContent==='compute');assert(workers.at(-1).lastReady.memoryRestored);

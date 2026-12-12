@@ -1,0 +1,31 @@
+{
+  "type": "result",
+  "environment": "Node worker_threads + real filesystem adapter; not a browser OPFS or rendered UI benchmark",
+  "node": "v24.22.3",
+  "platform": "win32 x64",
+  "cpu": "Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz",
+  "logicalCPUs": 12,
+  "ramGB": 68.605218816,
+  "inputBytes": 3000583032,
+  "events": 2932637,
+  "tracks": 8,
+  "relationKeys": 117306,
+  "importSeconds": 65.3031347,
+  "throughputMBps": 45.94852981843152,
+  "peakProcessRSSMB": 357.085184,
+  "diskBytes": 3190031386,
+  "querySamples": 80,
+  "coldQueryMedianMs": 17.402699999991455,
+  "coldQueryP95Ms": 257.23649999999907,
+  "warmQueryMedianMs": 11.855400000000373,
+  "warmQueryP95Ms": 296.093200000003,
+  "addressLookupMs": 22.33169999999518,
+  "addressMatches": 14,
+  "sourceHashes": {
+    "core.js": "9f8e1bf49c72c6ef079274dc33e1fc9702b7009026985b599970d7a1ffe232b6",
+    "relations.js": "4cedee4f16eda8615c7dc1658511414348280e73c481879f2ef68b0d903b796a"
+  },
+  "createdAt": "2026-12-12T18:43:28.189Z",
+  "mainThreadTicks": 1914,
+  "maxMainThreadTimerDelayMs": 344.5196999999971
+}

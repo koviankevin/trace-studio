@@ -1,0 +1,26 @@
+{
+  "type": "result",
+  "environment": "Node Worker + real filesystem; not browser OPFS or Canvas",
+  "createdAt": "2026-12-12T18:43:49.350Z",
+  "node": "v24.22.3",
+  "platform": "win32 x64",
+  "cpu": "Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz",
+  "inputBytes": 94702287,
+  "events": 1000000,
+  "counterTracks": 4,
+  "importSeconds": 12.5050504,
+  "peakProcessRSSMB": 369.307648,
+  "diskBytes": 157702286,
+  "manifestBytes": 2998423,
+  "querySamples": 80,
+  "width": 1200,
+  "maxNodes": 18593,
+  "coldQueryMedianMs": 26.740200000000186,
+  "coldQueryP95Ms": 64.27700000000186,
+  "warmQueryMedianMs": 32.106400000000576,
+  "warmQueryP95Ms": 73.4398000000001,
+  "allQueriedExtremaMatch": true,
+  "sourceHashes": {
+    "core.js": "9f8e1bf49c72c6ef079274dc33e1fc9702b7009026985b599970d7a1ffe232b6"
+  }
+}
